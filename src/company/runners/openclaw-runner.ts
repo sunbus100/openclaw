@@ -1,10 +1,15 @@
+import path from "node:path";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { resolveDefaultAgentId } from "../../agents/agent-scope.js";
+import { loadConfig } from "../../config/config.js";
+import { resolveOpenClawPackageRootSync } from "../../infra/openclaw-root.js";
 import type { CliAgentRunner, ParsedOutput, RunOpts } from "./base.js";
 import { isBinaryAvailable } from "./base.js";
 
 /**
- * Runner that invokes an OpenClaw agent via `openclaw agent --local`.
+ * Runner that invokes an OpenClaw agent via the bundled CLI entry when the
+ * current package root can be resolved, and falls back to `openclaw` on PATH.
  *
  * Output modes:
  *  - `--json` emits a single pretty-printed JSON object to stdout (all on one
@@ -19,18 +24,25 @@ export class OpenClawRunner implements CliAgentRunner {
   readonly name = "openclaw" as const;
 
   async isAvailable(): Promise<boolean> {
-    return isBinaryAvailable("openclaw");
+    return Boolean(resolveBundledOpenClawCliEntry()) || isBinaryAvailable("openclaw");
   }
 
   runTask(agentId: string, prompt: string, opts?: RunOpts): ChildProcess {
-    // Use the provided agent ID or fall back to the ClawDock agent's own ID
-    // (not "main") to prevent session lock collisions during parallel runs.
-    const openclawAgent = opts?.openclawAgentId ?? agentId;
+    const openclawAgent = opts?.openclawAgentId ?? resolveDefaultOpenClawAgentId();
     const fullPrompt = opts?.systemPrompt ? `[Role: ${opts.systemPrompt}]\n\n${prompt}` : prompt;
+    const { command, argsPrefix } = resolveOpenClawCliInvocation();
+    const args = [
+      ...argsPrefix,
+      "agent",
+      "--local",
+      "--json",
+      "--agent",
+      openclawAgent,
+      "-m",
+      fullPrompt,
+    ];
 
-    const args = ["agent", "--local", "--json", "--agent", openclawAgent, "-m", fullPrompt];
-
-    return spawn("openclaw", args, {
+    return spawn(command, args, {
       cwd: opts?.cwd,
       env: { ...process.env, ...opts?.env },
       stdio: ["ignore", "pipe", "pipe"],
@@ -155,4 +167,36 @@ function parseJsonResult(obj: Record<string, unknown>): ParsedOutput | null {
   }
 
   return null;
+}
+
+function resolveOpenClawCliInvocation(): { command: string; argsPrefix: string[] } {
+  const bundledCliEntry = resolveBundledOpenClawCliEntry();
+  if (bundledCliEntry) {
+    return {
+      command: process.execPath,
+      argsPrefix: [bundledCliEntry],
+    };
+  }
+
+  return {
+    command: "openclaw",
+    argsPrefix: [],
+  };
+}
+
+function resolveBundledOpenClawCliEntry(): string | null {
+  const packageRoot = resolveOpenClawPackageRootSync({
+    moduleUrl: import.meta.url,
+    argv1: process.argv[1],
+    cwd: process.cwd(),
+  });
+  return packageRoot ? path.join(packageRoot, "openclaw.mjs") : null;
+}
+
+function resolveDefaultOpenClawAgentId(): string {
+  try {
+    return resolveDefaultAgentId(loadConfig());
+  } catch {
+    return "main";
+  }
 }
